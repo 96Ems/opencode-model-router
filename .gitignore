@@ -1,0 +1,14 @@
+# Log files (runtime, contains session data)
+*.log
+
+# Testbed runtime artifacts
+testbed/model-router.log
+testbed/run.out
+testbed/run.err
+
+# Dependencies
+node_modules/
+
+# Editors
+.DS_Store
+*.swp
