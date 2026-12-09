@@ -333,9 +333,11 @@ export default Plugin.define({
             }
             const state = await loadState(ctx, sessionID) ?? newState(cfg.defaultBudget)
             if (event.type === "session.model.selected") {
-              if (cfg.enabled && !cfg.dryRun && cfg.respectUserOverride) {
+              const selected = event.data.model as Cell
+              if (cfg.enabled && !cfg.dryRun && cfg.respectUserOverride && !sameCell(selected, state.selected)) {
                 state.mode = "MANUEL"
                 state.manual = {}
+                state.selected = selected
                 state.reason = "sélection manuelle dans OpenCode"
                 state.pending = undefined
                 await save(sessionID, state)

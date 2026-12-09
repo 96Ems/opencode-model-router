@@ -109,6 +109,21 @@ test("manual selection of model or variant pauses routing across new prompts unt
   } finally { h.done() }
 })
 
+test("selection emitted after reroute does not pause automatic routing again", async () => {
+  const h = await harness()
+  try {
+    await h.prompt("s", "Quelle est la capitale du Japon ?")
+    expect(await h.resolve("s")).toMatchObject(light)
+    await h.emit("session.model.selected", { sessionID: "s", model: strong })
+    expect((await h.snapshot("s")).state.mode).toBe("MANUEL")
+    expect(await h.reroute("s")).toEqual({ enabled: true })
+    await h.emit("session.model.selected", { sessionID: "s", model: strong })
+    await h.prompt("s", "Quelle est la capitale de la Chine ?")
+    expect(await h.resolve("s", strong)).toMatchObject(light)
+    expect((await h.snapshot("s")).state.mode).toBe("AUTO")
+  } finally { h.done() }
+})
+
 test("explicit model and effort requests are sticky and variant-only requests retain the model", async () => {
   const h = await harness({ rearmOnNewPrompt: true })
   try {
