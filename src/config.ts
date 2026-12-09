@@ -29,13 +29,16 @@ export interface ModelRouterOptions {
   allowlist?: string[]
   denylist?: string[]
   maxCandidates?: number
+  referenceModel?: string
+  cacheSwitchPenalty?: number
+  allowAboveParent?: boolean
 }
 
 export interface ResolvedConfig {
   enabled: boolean
   dryRun: boolean
   logging: { enabled: boolean; file: string; level: LogLevel }
-  router: { providerID: string; id: string }
+  router?: { providerID: string; id: string }
   defaultBudget: number
   minBudget: number
   maxBudget: number
@@ -47,6 +50,9 @@ export interface ResolvedConfig {
   allowlist: string[]
   denylist: string[]
   maxCandidates: number
+  referenceModel: string
+  cacheSwitchPenalty: number
+  allowAboveParent: boolean
 }
 
 function envBool(name: string): boolean | undefined {
@@ -102,15 +108,17 @@ export function resolveConfig(raw: ModelRouterOptions): ResolvedConfig {
   const log = r.logging ?? {}
 
   const routerEnv = process.env.MODEL_ROUTER_ROUTER ?? "" // "provider/model"
-  let router = {
-    providerID: r.router?.providerID ?? "opencode-go",
-    id: r.router?.id ?? "deepseek-v4-flash",
+  let router: ResolvedConfig["router"]
+  if (r.router?.id) {
+    router = { providerID: r.router.providerID ?? "openai", id: r.router.id }
   }
   if (routerEnv.includes("/")) {
     const [providerID, ...rest] = routerEnv.split("/")
     router = { providerID, id: rest.join("/") }
   }
 
+  const minBudget = clampInt(r.minBudget ?? 3, 1, 50)
+  const maxBudget = clampInt(r.maxBudget ?? 8, minBudget, 50)
   return {
     enabled: r.enabled ?? envBool("MODEL_ROUTER_ENABLED") ?? true,
     dryRun: r.dryRun ?? envBool("MODEL_ROUTER_DRYRUN") ?? false,
@@ -120,9 +128,9 @@ export function resolveConfig(raw: ModelRouterOptions): ResolvedConfig {
       level: log.level ?? (process.env.MODEL_ROUTER_LOG_LEVEL as LogLevel) ?? "debug",
     },
     router,
-    defaultBudget: clampInt(r.defaultBudget ?? 2, 1, 50),
-    minBudget: clampInt(r.minBudget ?? 3, 1, 50),
-    maxBudget: clampInt(r.maxBudget ?? 8, 1, 50),
+    defaultBudget: clampInt(r.defaultBudget ?? 2, minBudget, maxBudget),
+    minBudget,
+    maxBudget,
     routeAgents: r.routeAgents,
     respectUserOverride: r.respectUserOverride ?? true,
     rearmOnNewPrompt: r.rearmOnNewPrompt ?? false,
@@ -131,5 +139,8 @@ export function resolveConfig(raw: ModelRouterOptions): ResolvedConfig {
     allowlist: r.allowlist ?? [],
     denylist: r.denylist ?? [],
     maxCandidates: clampInt(r.maxCandidates ?? 40, 1, 200),
+    referenceModel: r.referenceModel ?? "openai/gpt-6.2-sol",
+    cacheSwitchPenalty: Math.max(0, Math.min(1, Number(r.cacheSwitchPenalty ?? 0.18) || 0)),
+    allowAboveParent: r.allowAboveParent === true,
   }
 }

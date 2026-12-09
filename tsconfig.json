@@ -6,6 +6,8 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "strict": true,
+    "jsx": "preserve",
+    "jsxImportSource": "@opentui/solid",
     "skipLibCheck": true,
     "types": ["node"]
   },

@@ -1,5 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "opencode-go/deepseek-v4.1-flash",
-  "plugin": ["../src"]
+  "model": "openai/gpt-6.2-sol",
+  "plugins": [{
+    "package": "../",
+    "options": { "logging": { "enabled": false } }
+  }]
 }

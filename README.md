@@ -1,92 +1,59 @@
 # opencode-model-router
 
-Automatic **cheapest-capable model routing** plugin for [OpenCode V2](https://opencode.ai/v2/).
+Routeur adaptatif modèle + variante pour OpenCode **2.5.0**. Le même plugin fournit le routage, les statistiques et les panneaux TUI.
 
-A single intermediate "router" model call decides, per task, which model should
-handle the session — then re-evaluates on a turn budget or on demand from the
-working model itself.
+## Installation locale
 
-## How it works
-
-```
-prompt hook ──► router call (ctx.generate.text)
-                     │  input : user question + context summary
-                     │          + candidate models (price, limits, tools, optional family score)
-                     │  output: { providerID, modelID, reason, turns, confidence }
-                     ▼
-              ctx.session.switchModel(...)
-                     │
-context hook ────────┤  counts model steps; re-routes when budget is exhausted
-                     │
-reroute tool ────────┘  the working model can force a re-evaluation (task got
-                        harder → "up", simpler → "down", unsure → "auto")
-```
-
-## Features
-
-- **One-call routing** — the router model receives the user request, a context
-  summary, and the live candidate list with costs (`Model.Info.cost`), context
-  limits and tool support.
-- **Turn budget** — the router answers with `turns`: how many more model steps
-  to run before re-evaluating. Bounded by `minBudget` / `maxBudget`.
-- **Manual re-routing** — `tools.router.reroute({ direction, reason })` lets the
-  working model escalate or downgrade itself.
-- **Status tool** — `tools.router.route_status()` shows the current route.
-- **User override detection** — if the effective model diverges from the routed
-  one, routing pauses instead of fighting the user.
-- **JSONL logging** — every decision and every caught error is appended to a
-  dedicated log file; disable with `logging.enabled: false`.
-- **No core changes** — pure plugin, hooks only, never breaks a session.
-
-## Install
+Dans le dépôt du plugin, `npm ci`, puis référence le dossier **racine** dans `opencode.json(c)` :
 
 ```jsonc
-// opencode.jsonc
 {
-  "plugin": ["/absolute/path/to/opencode-model-router/src"]
+  "plugins": [{
+    "package": "/chemin/absolu/opencode-model-router",
+    "options": {
+      "minBudget": 3,
+      "defaultBudget": 5,
+      "maxBudget": 8,
+      "referenceModel": "openai/gpt-6.2-sol"
+    }
+  }]
 }
 ```
 
-> V2 requires plugin entries to be **directories** containing an `index.ts`.
+Le serveur et la TUI se chargent depuis cette seule entrée. OpenAI doit déjà être disponible dans OpenCode. Aucun changement de cœur ou de protocole HTTP n’est requis. **Ne charge pas Gearbox en parallèle** : retire son entrée de `plugins` et garde uniquement `opencode-model-router` pour éviter deux routeurs qui se disputent le modèle et la variante.
 
-## Configure
+Les options `enabled`, `dryRun`, `allowlist`, `denylist`, `routeAgents`, `respectUserOverride`, `rearmOnNewPrompt`, `includeRerouteTool` et `scoresByFamily` restent disponibles. Le fichier `~/.config/opencode/model-router.json` reste pris en charge ; les options du plugin prennent le dessus. `dryRun` montre une proposition dans le statut sans modifier la requête.
 
-Option 1 — `~/.config/opencode/model-router.json` (recommended, works with a
-string-form global install):
+## Routage
 
-```json
-{
-  "enabled": true,
-  "logging": { "enabled": true, "file": "~/.cache/opencode-model-router/model-router.log", "level": "debug" },
-  "router": { "providerID": "opencode-go", "id": "deepseek-v4-flash" },
-  "defaultBudget": 5,
-  "minBudget": 5,
-  "maxBudget": 10,
-  "respectUserOverride": true
-}
-```
+OpenCode renseigne le catalogue (`model.list().data`, `variants[].id`). Une décision est liée à une cellule réellement présente. Une variante explicite est reportée vers le niveau le plus proche si nécessaire, avec préférence au niveau inférieur en cas d’égalité. Un modèle sans variante reçoit son réglage par défaut ; `variant: null` dans la décision signifie qu’aucun ID de variante n’est transmis à OpenCode.
 
-Option 2 — environment variables: `MODEL_ROUTER_ENABLED`, `MODEL_ROUTER_DRYRUN`,
-`MODEL_ROUTER_ROUTER` (`provider/model`), `MODEL_ROUTER_LOG`, `MODEL_ROUTER_CONFIG`,
-`MODEL_ROUTER_LOGGING`, `MODEL_ROUTER_STDERR=1` (mirror logs to stderr).
+Le classifieur local combine le prompt, le contexte récent, la difficulté et le nom de l’agent. Un classifieur OpenAI facultatif peut être configuré avec `router: { "providerID": "openai", "id": "…" }` ; par défaut aucun appel supplémentaire n’est effectué. La boucle primaire utilise `experimental.model.resolve` pour changer la **requête effective**, sans modifier la sélection persistée par OpenCode. Le parent fournit le plafond de capacité du sous-agent ; `allowAboveParent: true` le lève explicitement.
 
-Precedence: env > plugin options > config file > defaults.
+La logique d’effort est intégrée à ce plugin : faible pour une recherche simple, médium pour une édition, élevé pour un debug multi-fichiers, très élevé pour concevoir une architecture. **La planification et l’exécution sont séparées** : `conçois/planifie l’architecture` peut utiliser Astra et `xhigh`; `implémente/refactor cette architecture` est limité aux modèles au plus équivalents à `gpt-6.2-sol`, avec `medium` comme effort visé. Les suivis courts réutilisent la cellule courante sans appel de classification supplémentaire. `none` peut être choisi quand OpenCode l’expose et qu’un raisonnement supplémentaire n’est pas nécessaire.
 
-Optional quality hints per family (`scoresByFamily`) are passed to the router;
-the router also relies on its own knowledge of model families, so scores are
-optional.
+Le score combine une pénalité si la qualité estimée est insuffisante, l’écart à l’effort visé, la capacité et le prix relatifs, la stabilité de la cellule et l’historique local. Un écart marginal est absorbé par le coût du changement. Ce coût augmente avec les tokens relus, la taille du contexte et les transitions récentes. Un changement de variante est moins pénalisé qu’un changement de modèle. Une hausse nette de difficulté réduit cette pénalité. Les tâches similaires ou incertaines conservent normalement la cellule et le budget restant. L’historique intervient après au moins cinq étapes évaluables réparties sur au moins 24 heures pour le même triplet tâche, agent, cellule. Le succès est celui de l’étape OpenCode, pas une mesure de la qualité métier.
 
-## Roadmap / decisions
+Les sélections manuelles et les demandes comme `utilise GPT-6.2 Sol` ou `utilise high` sont persistantes. `/router-reroute` (commande `router.reroute`) relance le routage. Le tool `router.reroute` permet au modèle de réévaluer une route automatique sans annuler un override humain. `rearmOnNewPrompt` réarme une pause technique sur le prompt suivant. Le tool `router.route_status` reste disponible.
 
-See [ADR-0001](ADR-0001-routage-automatique-des-modeles.md) for the architecture
-decision record: design choices, trade-offs, and open points (notably the
-immediate stop-and-resume via `session.interrupt`/`background`).
+## TUI et mesures
 
-## Dev
+- `/router-status` : état, cellule effective, proposition, agent, parent, budget, cache et dernières décisions.
+- `/router-stats` : session, sept derniers jours, total et scénario indicatif à modèle stable.
+- `/router-matrix` : niveaux exposés par modèle, observations et score appris.
+
+Les requêtes et étapes comptent les étapes primaires observées ; les nouvelles tentatives réseau et les appels auxiliaires ne sont pas comptés séparément. OpenCode remonte les tokens d’entrée nouveaux, le cache lu ou écrit, les tokens de sortie et de raisonnement, et le coût de l’étape. Le coût d’un classifieur configuré est indisponible sur l’API `generate.text` de la version 2.5.0.
+
+Le scénario stable est une **estimation** : pour un changement automatique de modèle, il considère la baisse de cache lu entre les deux étapes comme potentiellement évitable. Le modèle de référence est configurable, sans rejeu sur ce modèle ; le scénario suppose un contexte et une politique de cache comparables. L’estimation ne mesure ni les tokens réellement économisés ni une économie financière. Un abonnement ChatGPT peut remonter `0 $` ; le plugin ne présente alors pas d’économie en dollars.
+
+Les statistiques et décisions restent dans le stockage local du plugin. Les prompts ne sont pas enregistrés par le routeur.
+
+## Vérification
 
 ```sh
-bun build src/index.ts --target=bun   # syntax check
+npm test
+npm run typecheck
+python3 tests/tui-smoke.py  # OpenCode 2.5.0 et pexpect ; serveur de modèles factice sur localhost
 ```
 
-A self-contained test project lives in `testbed/` (run an isolated OpenCode
-server there with `opencode run --standalone`).
+[ADR historique](ADR-0001-routage-automatique-des-modeles.md) : décrit le routeur précédent, avant le routage par cellule et le hook de résolution.

@@ -1,417 +1,436 @@
-/**
- * model-router — OpenCode V2 plugin.
- *
- * Automatically routes a session to the cheapest model capable of the task,
- * using a single intermediate "router" model call. See
- * ../ADR-0001-routage-automatique-des-modeles.md.
- *
- * Design notes:
- *  - `ctx.generate.text` is used for the router call: no session, no tools,
- *    no history pollution, and it does not re-enter the `context` hook.
- *  - Every hook callback is wrapped: a bug here must never break a session.
- *  - A dedicated JSONL log file records every decision and every caught error.
- */
-
-import { createLogger } from "./logger.ts"
+import { Model, Plugin, Provider } from "@opencode/plugin"
+import type { Context } from "@opencode/plugin/promise/plugin"
 import { resolveConfig } from "./config.ts"
-import { loadState, saveState, type RouteState } from "./state.ts"
-import { collectCandidates, type Candidate } from "./models.ts"
-import { callRouter, summarizeMessages, type RouterDecision } from "./router.ts"
+import { cellLabel, sameCell, selectCell, withinParent, type Cell } from "./decision.ts"
+import { createLogger } from "./logger.ts"
+import { collectCandidates, EFFORTS, MODEL_CANDIDATES, nearestVariant } from "./models.ts"
+import { classify, type Direction } from "./router.ts"
+import { RouterRPC } from "./rpc.ts"
+import { loadState, newState, persist, saveState, type RouteState } from "./state.ts"
+import { aggregate, usageKey, type Usage } from "./stats.ts"
 
-const MAX_HISTORY = 20
-const SUMMARY_CHARS = 2000
-const GRACE_STEPS = 3
-
-function label(ref: { providerID?: string; id?: string } | undefined): string {
-  return `${ref?.providerID ?? "?"}/${ref?.id ?? "?"}`
+async function readUsage(ctx: Context, prefix = "usage:"): Promise<Usage[]> {
+  const usage: Usage[] = []
+  let after: string | undefined
+  do {
+    const page = await ctx.storage.scan({ prefix, after, limit: 200 })
+    for (const entry of page.entries) {
+      usage.push(entry.value as unknown as Usage)
+    }
+    after = page.next
+  } while (after)
+  return usage.filter((row) => row?.cell?.id && Number.isFinite(row.at))
 }
 
-export default {
+function manualRequest(text: string) {
+  const explicitEffort = EFFORTS.find((effort) => new RegExp(
+    `^(?:${effort}\\s+effort|effort\\s+${effort})(?:$|[.,!:\\s])`, "iu",
+  ).test(text.trim()))
+  if (explicitEffort) {
+    return { model: undefined, variant: explicitEffort }
+  }
+  const match = /^(?:peux-tu\s+)?(?:utilise(?:r|z)?|use|switch to|passe (?:sur|à))\s+([^\n.!?]+(?:\.\d[^\n!?]*)?)/iu.exec(text.trim())
+  if (!match) {
+    return undefined
+  }
+  const value = match[1].trim().toLowerCase()
+  const normalized = value.replace(/^openai\//, "").replace(/[-\s]+/g, " ")
+  const model = MODEL_CANDIDATES.find((id) => {
+    const name = id.replace(/-/g, " ")
+    return normalized === name || normalized.startsWith(`${name} `) || normalized.startsWith(`${name}#`)
+  })
+  const variant = EFFORTS.find((effort) => new RegExp(`(?:^|[#\\s])${effort}(?:$|\\s)`).test(value))
+  if (model || variant) {
+    return { model, variant }
+  }
+}
+
+function modelRef(cell: Cell): Model.Ref {
+  const ref = { providerID: Provider.ID.make(cell.providerID), id: Model.ID.make(cell.id) }
+  if (cell.variant !== undefined) {
+    return { ...ref, variant: Model.VariantID.make(cell.variant) }
+  }
+  return ref
+}
+
+export default Plugin.define({
   id: "model-router",
-  setup: async (ctx: any) => {
-    const cfg = resolveConfig(ctx.options ?? {})
+  async setup(ctx) {
+    const cfg = resolveConfig(ctx.options)
     const log = createLogger(cfg.logging)
+    const drafts = new Map<string, { id: string; text: string }>()
+    const locks = new Map<string, Promise<unknown>>()
+    const active = new Map<string, Omit<Usage, "outcome">>()
+    let learning: Promise<Usage[]> | undefined
+    const abort = new AbortController()
+    let notify = (_sessionID: string) => {}
 
-    log.info("plugin.setup", {
-      enabled: cfg.enabled,
-      dryRun: cfg.dryRun,
-      router: `${cfg.router.providerID}/${cfg.router.id}`,
-      defaultBudget: cfg.defaultBudget,
-      minBudget: cfg.minBudget,
-      maxBudget: cfg.maxBudget,
-      maxCandidates: cfg.maxCandidates,
-      respectUserOverride: cfg.respectUserOverride,
-      logFile: cfg.logging.file,
-    })
-
-    if (!cfg.enabled) {
-      log.warn("plugin.disabled", { reason: "options.enabled=false" })
-      return
-    }
-
-    const buildState = (
-      match: Candidate,
-      decision: RouterDecision,
-      trigger: string,
-      previous: RouteState | undefined,
-    ): RouteState => {
-      const budget = Math.max(
-        cfg.minBudget,
-        Math.min(cfg.maxBudget, Math.floor(decision.turns || cfg.defaultBudget)),
-      )
-      return {
-        current: { providerID: match.providerID, id: match.id },
-        reason: decision.reason || "",
-        budget,
-        used: 0,
-        paused: false,
-        mismatches: 0,
-        grace: GRACE_STEPS,
-        pending: undefined,
-        updatedAt: Date.now(),
-        history: [
-          ...(previous?.history ?? []),
-          {
-            at: Date.now(),
-            from: previous ? label(previous.current) : "-",
-            to: label(match),
-            trigger,
-            reason: decision.reason || "",
-          },
-        ].slice(-MAX_HISTORY),
-      }
-    }
-
-    const route = async (
-      sessionID: string,
-      opts: {
-        trigger: string
-        question?: string
-        summary?: string
-        hint?: string
-        direction?: string
-        previous?: RouteState
-        observed?: { providerID: string; id: string }
-      },
-    ): Promise<RouteState | undefined> => {
-      const rlog = log.withScope("route")
-      const candidates = await collectCandidates(ctx, cfg)
-      if (candidates.length === 0) {
-        rlog.warn("no-candidates", { sessionID })
-        return undefined
-      }
-
-      const decision = await callRouter(ctx, cfg, rlog, {
-        question: opts.question ?? "",
-        summary: opts.summary ?? "",
-        hint: opts.hint,
-        direction: opts.direction,
-        current: opts.previous?.current,
-        candidates,
-        defaultBudget: cfg.defaultBudget,
-        maxBudget: cfg.maxBudget,
-      })
-      if (!decision) {
-        rlog.warn("no-decision", { sessionID, trigger: opts.trigger })
-        return undefined
-      }
-
-      const match = candidates.find(
-        (c) => c.providerID === decision.providerID && c.id === decision.modelID,
-      )
-      if (!match) {
-        rlog.warn("unknown-model", {
-          sessionID,
-          decided: `${decision.providerID}/${decision.modelID}`,
-        })
-        return undefined
-      }
-
-      const state = buildState(match, decision, opts.trigger, opts.previous)
+    async function save(sessionID: string, state: RouteState) {
       await saveState(ctx, sessionID, state)
-
-      const sameAsCurrent =
-        !!opts.observed &&
-        opts.observed.providerID === match.providerID &&
-        opts.observed.id === match.id
-
-      if (cfg.dryRun) {
-        rlog.info("dry-run", {
-          sessionID,
-          to: label(state.current),
-          budget: state.budget,
-          trigger: opts.trigger,
-          reason: state.reason,
-        })
-        return state
-      }
-
-      if (sameAsCurrent) {
-        rlog.info("kept", {
-          sessionID,
-          model: label(state.current),
-          budget: state.budget,
-          trigger: opts.trigger,
-        })
-        return state
-      }
-
-      try {
-        await ctx.session.switchModel({
-          sessionID,
-          model: { providerID: match.providerID, id: match.id },
-        })
-        rlog.info("applied", {
-          sessionID,
-          to: label(state.current),
-          budget: state.budget,
-          trigger: opts.trigger,
-          confidence: decision.confidence,
-          reason: state.reason,
-        })
-      } catch (err) {
-        rlog.error("switch-failed", { sessionID, to: label(state.current), error: err })
-      }
-      return state
+      notify(sessionID)
     }
 
-    // ---- prompt hook: initial route (runs before model resolution) --------
-    await ctx.session.hook("prompt", async (event: any) => {
-      const h = log.withScope("hook.prompt")
-      try {
-        const sessionID = event?.sessionID
-        if (!sessionID) return
-        const existing = await loadState(ctx, sessionID)
-        if (existing?.paused && !cfg.rearmOnNewPrompt) {
-          h.debug("skip-paused", { sessionID })
-          return
+    function serialized<T>(sessionID: string, operation: () => Promise<T>): Promise<T> {
+      const task = (locks.get(sessionID) ?? Promise.resolve()).catch(() => {}).then(operation)
+      locks.set(sessionID, task)
+      const cleanup = () => {
+        if (locks.get(sessionID) === task) {
+          locks.delete(sessionID)
         }
-        const question = String(event?.prompt?.text ?? "")
-        h.debug("enter", { sessionID, text: question.slice(0, 300) })
-        let observed: { providerID: string; id: string } | undefined
-        try {
-          const info = await ctx.session.get({ sessionID })
-          if (info?.model?.providerID && info?.model?.id) {
-            observed = { providerID: info.model.providerID, id: info.model.id }
+      }
+      void task.then(cleanup, cleanup)
+      return task
+    }
+
+    async function reroute(sessionID: string, direction: Direction, hint: string, user: boolean) {
+      return serialized(sessionID, async () => {
+        const state = await loadState(ctx, sessionID) ?? newState(cfg.defaultBudget)
+        if (!cfg.enabled || (!user && state.mode === "MANUEL")) {
+          return false
+        }
+        state.mode = "AUTO"
+        delete state.manual
+        state.pending = { direction, hint }
+        await save(sessionID, state)
+        return true
+      })
+    }
+
+    try {
+      const registration = await ctx.rpc.register(RouterRPC, {
+        snapshot: async (input) => {
+          const { sessionID, compact } = input as { sessionID?: string; compact?: boolean }
+          const state = sessionID ? await loadState(ctx, sessionID) : undefined
+          if (compact) {
+            return JSON.parse(JSON.stringify({ enabled: cfg.enabled, dryRun: cfg.dryRun, state: state ?? null }))
           }
-        } catch {
-          observed = undefined
-        }
-        await route(sessionID, { trigger: "prompt", question, previous: existing, observed })
-      } catch (err) {
-        h.error("error", { error: err })
+          const [candidates, usage, catalog] = await Promise.all([
+            collectCandidates(ctx, cfg), readUsage(ctx).catch(() => []), ctx.model.list().catch(() => undefined),
+          ])
+          const payload = {
+            enabled: cfg.enabled, dryRun: cfg.dryRun, referenceModel: cfg.referenceModel,
+            referenceAvailable: catalog?.data.some((model) =>
+              model.enabled && model.status === "active" && `${model.providerID}/${model.id}` === cfg.referenceModel) ?? false,
+            state: state ?? null, candidates,
+            session: aggregate(usage.filter((row) => row.sessionID === sessionID)),
+            week: aggregate(usage, Date.now() - 7 * 86400_000),
+            total: aggregate(usage),
+          }
+          return JSON.parse(JSON.stringify(payload))
+        },
+        reroute: async (input) => {
+          const { sessionID } = input as { sessionID: string }
+          return { enabled: await reroute(sessionID, "auto", "", true) }
+        },
+      })
+      if (registration?.events) {
+        notify = (sessionID) => { void registration.events.emit("changed", { sessionID }).catch(() => {}) }
+      }
+    } catch {
+      log.warn("rpc.unavailable")
+    }
+
+    await ctx.session.hook("prompt", (event) => {
+      if (cfg.enabled) {
+        drafts.set(event.sessionID, { id: event.messageID, text: event.prompt.text })
       }
     })
 
-    // ---- context hook: turn counter + periodic / forced re-route ----------
-    await ctx.session.hook("context", async (event: any) => {
-      const h = log.withScope("hook.context")
+    await ctx.session.hook("experimental.model.resolve", async (event) => {
+      if (!cfg.enabled || event.kind !== "primary" || event.model.providerID !== "openai" ||
+          (cfg.routeAgents?.length && !cfg.routeAgents.includes(event.agent))) {
+        return
+      }
       try {
-        const sessionID = event?.sessionID
-        if (!sessionID) return
-        const ref = event?.model ?? {}
-        let state = await loadState(ctx, sessionID)
+        await serialized(event.sessionID, async () => {
+          const { sessionID, agent } = event
+          const observed = event.model
+          const state = await loadState(ctx, sessionID) ?? newState(cfg.defaultBudget)
+          const info = await ctx.session.get({ sessionID })
+          let parent: Cell | undefined
+          if (info.parentID) {
+            const parentState = await loadState(ctx, info.parentID)
+            parent = parentState?.current ?? (await ctx.session.get({ sessionID: info.parentID })).model
+            if (!parent && !cfg.allowAboveParent) {
+              return
+            }
+          }
+          state.parentModel = parent
+          state.agent = agent
 
-        h.debug("enter", {
-          sessionID,
-          agent: event?.agent,
-          model: label(ref),
-          state: state
-            ? {
-                current: label(state.current),
-                used: state.used,
-                budget: state.budget,
-                paused: state.paused,
-                pending: state.pending ?? null,
+          const messages = await ctx.session.context({ sessionID })
+          const user = messages.slice().reverse().find((message) => message.type === "user")
+          // A queued draft does not supersede the latest delivered prompt.
+          const draft = drafts.get(sessionID)
+          const prompt = user ?? draft
+          if (draft && prompt?.id === draft.id) {
+            drafts.delete(sessionID)
+          }
+          const fresh = !!prompt && prompt.id !== state.promptID
+          const explicit = fresh ? manualRequest(prompt.text) : undefined
+          if (fresh) {
+            state.promptID = prompt.id
+          }
+          if (fresh && cfg.rearmOnNewPrompt && state.mode === "PAUSED") {
+            state.mode = "AUTO"
+            delete state.manual
+          }
+          const candidates = await collectCandidates(ctx, cfg)
+          if (explicit?.model) {
+            state.mode = "MANUEL"
+            state.reason = "modèle demandé dans le prompt"
+            state.manual = { explicitModel: true }
+            const { data: catalog } = await ctx.model.list()
+            const selected = catalog.find((model) => model.providerID === observed.providerID &&
+              model.id === explicit.model && model.enabled && model.status === "active")
+            if (selected) {
+              state.manual.cell = { providerID: selected.providerID, id: selected.id }
+              if (explicit.variant) {
+                state.manual.cell.variant = nearestVariant({
+                  variants: selected.variants.map((variant) => variant.id),
+                }, explicit.variant)
               }
-            : null,
-        })
-
-        if (cfg.routeAgents && Array.isArray(cfg.routeAgents) && cfg.routeAgents.length > 0) {
-          if (event?.agent && !cfg.routeAgents.includes(event.agent)) {
-            h.debug("skip-agent", { sessionID, agent: event.agent })
+            }
+          } else if (explicit?.variant) {
+            state.mode = "MANUEL"
+            state.reason = "variante demandée dans le prompt"
+            state.manual = { variant: explicit.variant }
+          }
+          if (state.mode === "MANUEL" && !state.manual?.variant && !state.pending) {
+            const manual = state.manual?.cell
+            const catalog = manual && !cfg.dryRun ? (await ctx.model.list()).data : []
+            if (manual && catalog.some((m) => m.providerID === manual.providerID && m.id === manual.id &&
+                m.enabled && m.status === "active" && (!manual.variant || m.variants.some((v) => v.id === manual.variant)))) {
+              event.model = modelRef(manual)
+            }
+            state.selected = manual ?? observed
+            await save(sessionID, state)
             return
           }
-        }
-
-        if (!state) {
-          const routed = await route(sessionID, {
-            trigger: "context-init",
-            summary: summarizeMessages(event?.messages, SUMMARY_CHARS),
-            observed: { providerID: ref.providerID, id: ref.id },
-          })
-          if (!routed) {
-            // Avoid retrying the router on every single step.
-            await saveState(ctx, sessionID, {
-              current: { providerID: ref.providerID ?? "", id: ref.id ?? "" },
-              reason: "route-failed fallback",
-              budget: cfg.defaultBudget,
-              used: 1,
-              paused: true,
-              mismatches: 0,
-              grace: 0,
-              updatedAt: Date.now(),
-              history: [],
-            })
+          const valid = (cell?: Cell) => candidates.some((model) => model.id === cell?.id && model.providerID === cell.providerID &&
+            withinParent(model, parent, cfg) && (!cell.variant || model.variants.includes(cell.variant)))
+          if (state.mode === "PAUSED" && !state.pending) {
+            if (!cfg.dryRun && valid(state.selected)) {
+              event.model = modelRef(state.selected!)
+            }
+            return
           }
-          return
-        }
-
-        // User override detection, with grace for switchModel latency.
-        const matches =
-          state.current.providerID === ref.providerID && state.current.id === ref.id
-        if (matches) {
-          state.grace = 0
-          state.mismatches = 0
-        } else if (state.grace > 0) {
-          state.grace -= 1
-          h.debug("grace", {
-            sessionID,
-            expected: label(state.current),
-            actual: label(ref),
-            grace: state.grace,
-          })
-        } else {
-          state.mismatches += 1
-          if (cfg.respectUserOverride && !state.paused && state.mismatches >= 2) {
-            state.paused = true
-            h.warn("user-override-detected", {
-              sessionID,
-              expected: label(state.current),
-              actual: label(ref),
-            })
+          const current = state.current?.providerID === observed.providerID ? state.current : observed
+          if (state.manual?.variant) {
+            const model = (await ctx.model.list()).data.find((item) => item.providerID === current.providerID && item.id === current.id)
+            if (model) {
+              const cell = { providerID: current.providerID, id: current.id,
+                variant: nearestVariant({ variants: model.variants.map((item) => item.id) }, state.manual.variant) }
+              state.selected = cell
+              if (!cfg.dryRun) {
+                event.model = modelRef(cell)
+              }
+            }
+            await save(sessionID, state)
+            return
           }
-        }
+          const reevaluate = fresh || !valid(state.selected) || state.used >= state.budget || !!state.pending
+          if (!reevaluate) {
+            if (!cfg.dryRun && valid(state.selected)) {
+              event.model = modelRef(state.selected!)
+            }
+            return
+          }
 
-        // Forced re-route requested by the working model (tool).
-        if (state.pending) {
+          const summary = messages.slice(-12).flatMap((message) => {
+            if (message.id !== prompt?.id && message.type === "user") {
+              return [message.text.slice(-350)]
+            }
+            if (message.type === "compaction" && message.status === "completed") {
+              return [message.summary]
+            }
+            return []
+          }).join("\n").slice(-3000)
+          const contextTokens = Math.max(state.contextTokens ?? 0, Math.ceil((summary.length + (prompt?.text.length ?? 0)) / 4))
           const pending = state.pending
-          state.pending = undefined
-          state.used += 1
-          await saveState(ctx, sessionID, state)
-          h.info("forced-reroute", { sessionID, direction: pending.direction })
-          await route(sessionID, {
-            trigger: `tool:${pending.direction}`,
-            summary: summarizeMessages(event?.messages, SUMMARY_CHARS),
-            hint: pending.hint,
-            direction: pending.direction,
-            previous: state,
-            observed: { providerID: ref.providerID, id: ref.id },
-          })
-          return
-        }
-
-        if (state.paused) {
-          await saveState(ctx, sessionID, state)
-          return
-        }
-
-        state.used += 1
-        await saveState(ctx, sessionID, state)
-        if (state.used >= state.budget) {
-          h.info("budget-exhausted", { sessionID, used: state.used, budget: state.budget })
-          await route(sessionID, {
-            trigger: "budget",
-            summary: summarizeMessages(event?.messages, SUMMARY_CHARS),
-            previous: state,
-            observed: { providerID: ref.providerID, id: ref.id },
-          })
-        }
-      } catch (err) {
-        h.error("error", { error: err })
+          delete state.pending
+          try {
+            const { task, routerCost } = await classify(ctx, cfg, {
+              question: prompt?.text ?? "", summary, agent, steps: state.used,
+              contextTokens, hint: pending?.hint,
+            })
+            learning ??= readUsage(ctx).catch(() => [])
+            const usage = await learning
+            const selected = selectCell({
+              candidates, task, agent, current, parent, previousTask: state.task, usage,
+              contextTokens, cacheRead: state.cacheRead ?? 0,
+              recentChanges: state.history.filter((entry) => entry.at > Date.now() - 600000 && entry.from !== entry.to).length,
+              toolSeries: !fresh && state.toolSeries, direction: pending?.direction, variant: state.manual?.variant,
+            }, cfg)
+            if (!selected) {
+              state.reason = "aucune cellule compatible"
+              state.selected = undefined
+              state.mode = "PAUSED"
+            } else {
+              const { cell, decision } = selected
+              const retainBudget = sameCell(current, cell) && state.used < state.budget && !pending
+              if (!retainBudget) {
+                state.budget = decision.turns
+                state.used = 0
+              }
+              decision.turns = state.budget
+              state.selected = cell
+              state.decision = decision
+              state.task = task
+              state.mode = state.manual?.variant ? "MANUEL" : "AUTO"
+              state.reason = decision.reason
+              const at = Date.now()
+              state.history = [...state.history, {
+                at, from: cellLabel(current), to: cellLabel(cell),
+                trigger: pending ? `tool:${pending.direction}` : fresh ? "prompt" : "budget",
+                reason: decision.reason,
+              }].slice(-20)
+              if (routerCost !== undefined || selected.kept) {
+                void persist(ctx, usageKey(sessionID, `decision:${at}:${state.promptID ?? ""}`), {
+                  at, sessionID, cell, agent, routerCost, avoided: selected.kept,
+                  outcome: "success", step: false,
+                } satisfies Usage)
+              }
+              if (!cfg.dryRun) {
+                event.model = modelRef(cell)
+              }
+              log.info(cfg.dryRun ? "dry-run" : "decision", { sessionID, ...decision })
+            }
+          } catch {
+            state.mode = "PAUSED"
+            state.reason = "classification indisponible · combinaison conservée"
+            if (!cfg.dryRun && valid(state.selected)) {
+              event.model = modelRef(state.selected!)
+            }
+          }
+          await save(sessionID, state)
+        })
+      } catch {
+        log.warn("resolve.failed")
       }
     })
 
-    // ---- tools ------------------------------------------------------------
-    if (cfg.includeRerouteTool) {
-      await ctx.tool.transform((tools: any) => {
-        tools.add({
-          name: "reroute",
-          description:
-            "Force the model router to re-evaluate which model should handle this task. " +
-            "Call it when the task turned out harder than expected (direction 'up'), " +
-            "simpler than expected (direction 'down'), or when unsure ('auto'). " +
-            "The router re-evaluates before your next turn.",
-          input: {
-            type: "object",
-            properties: {
-              direction: {
-                type: "string",
-                enum: ["up", "down", "auto"],
-                description: "Expected change in difficulty.",
-              },
-              reason: { type: "string", description: "Why the routing should change." },
-            },
-            required: ["reason"],
-            additionalProperties: false,
-          },
-          options: { namespace: "router", codemode: true },
-          execute: async (args: any, tctx: any) => {
-            const h = log.withScope("tool.reroute")
-            try {
-              const sessionID = tctx?.sessionID
-              let state = await loadState(ctx, sessionID)
-              if (!state) {
-                state = {
-                  current: { providerID: "", id: "" },
-                  reason: "pending",
-                  budget: cfg.defaultBudget,
-                  used: 0,
-                  paused: false,
-                  mismatches: 0,
-                  grace: 0,
-                  updatedAt: Date.now(),
-                  history: [],
-                }
-              }
-              const direction =
-                args?.direction === "up" || args?.direction === "down" ? args.direction : "auto"
-              state.pending = { direction, hint: String(args?.reason ?? "") }
-              await saveState(ctx, sessionID, state)
-              h.info("requested", { sessionID, direction, reason: state.pending.hint })
-              return {
-                content: `Reroute requested (${direction}). The router will re-evaluate before your next turn.`,
-              }
-            } catch (err) {
-              h.error("error", { error: err })
-              return { content: `reroute failed: ${err instanceof Error ? err.message : String(err)}` }
+    await ctx.session.hook("context", (event) => {
+      if (event.model.providerID !== "openai") {
+        drafts.delete(event.sessionID)
+      }
+    })
+
+    async function observe() {
+      for await (const event of ctx.event.subscribe({ signal: abort.signal, types: [
+        "session.step.started", "session.step.ended", "session.step.failed",
+        "session.model.selected", "session.execution.interrupted", "session.execution.failed",
+        "session.inbox.cancelled", "session.deleted",
+      ] })) {
+        const data = event.data
+        const sessionID = data.sessionID
+        try {
+          await serialized(sessionID, async () => {
+            if (event.type === "session.deleted") {
+              active.delete(sessionID)
+              drafts.delete(sessionID)
+              return
             }
+            const state = await loadState(ctx, sessionID) ?? newState(cfg.defaultBudget)
+            if (event.type === "session.model.selected") {
+              if (cfg.enabled && !cfg.dryRun && cfg.respectUserOverride) {
+                state.mode = "MANUEL"
+                state.manual = {}
+                state.reason = "sélection manuelle dans OpenCode"
+                state.pending = undefined
+                await save(sessionID, state)
+              }
+              return
+            }
+            if (event.type === "session.step.started") {
+              const { model, agent } = event.data
+              const modelChanged = !!state.current && (model.id !== state.current.id || model.providerID !== state.current.providerID)
+              const variantChanged = !!state.current && model.variant !== state.current.variant
+              if (modelChanged || variantChanged) {
+                state.lastTransition = { at: event.created, from: cellLabel(state.current), to: cellLabel(model) }
+              }
+              active.set(sessionID, {
+                at: event.data.started, sessionID, cell: model, agent, category: state.task?.category,
+                reason: state.reason, step: true, modelChanged, variantChanged,
+                routed: !cfg.dryRun && state.mode === "AUTO" && sameCell(model, state.selected),
+                estimatedMiss: modelChanged && !cfg.dryRun && state.mode === "AUTO" && sameCell(model, state.selected) ? state.cacheRead : 0,
+              })
+              state.current = model
+              state.agent = agent
+              state.used++
+              await save(sessionID, state)
+              return
+            }
+            let step = active.get(sessionID)
+            if (event.type === "session.inbox.cancelled") {
+              if (state.current) {
+                await persist(ctx, usageKey(sessionID, event.id), {
+                  at: event.created, sessionID, cell: state.current, agent: state.agent ?? "—",
+                  category: state.task?.category, outcome: "cancelled", step: false, reason: state.reason,
+                } satisfies Usage)
+              }
+              return
+            }
+            if (!step) {
+              return
+            }
+            active.delete(sessionID)
+            let outcome: Usage["outcome"] = "error"
+            if (event.type === "session.execution.interrupted") {
+              outcome = "interrupted"
+            }
+            if (event.type === "session.step.ended" || event.type === "session.step.failed") {
+              const { tokens, cost } = event.data
+              step = {
+                ...step, input: tokens?.input, output: tokens?.output, reasoning: tokens?.reasoning,
+                cacheRead: tokens?.cache.read, cacheWrite: tokens?.cache.write, cost,
+                estimatedMiss: Math.max(0, (step.estimatedMiss ?? 0) - (tokens?.cache.read ?? 0)),
+              }
+              if (event.type === "session.step.ended") {
+                outcome = event.data.finish === "stop" || event.data.finish === "tool-calls" ? "success" : "error"
+                state.toolSeries = event.data.finish === "tool-calls"
+              }
+              state.cacheRead = tokens?.cache.read
+              state.contextTokens = (tokens?.input ?? 0) + (tokens?.cache.read ?? 0) + (tokens?.cache.write ?? 0)
+              await save(sessionID, state)
+            }
+            const row = { ...step, duration: Math.max(0, event.created - step.at), outcome }
+            await persist(ctx, usageKey(sessionID, event.id), row)
+            if (learning) {
+              (await learning).push(row)
+            }
+          })
+        } catch {
+          log.warn("event.failed", { type: event.type })
+        }
+      }
+    }
+    void observe().catch(() => log.warn("events.unavailable"))
+
+    if (cfg.enabled && cfg.includeRerouteTool) {
+      await ctx.tool.transform((tools) => {
+        tools.add({
+          name: "reroute", description: "Re-evaluate task difficulty before the next step.",
+          input: { type: "object", properties: { direction: { enum: ["up", "down", "auto"] }, reason: { type: "string" } },
+            required: ["reason"], additionalProperties: false },
+          options: { namespace: "router", codemode: true },
+          execute: async (args, tool) => {
+            const { direction, reason } = args as { direction?: Direction; reason: string }
+            const applied = await reroute(tool.sessionID, direction ?? "auto", reason.slice(0, 400), false)
+            return { content: applied ? "Reroute requested." : "Manual selection: use /router-reroute to resume." }
           },
         })
-
         tools.add({
-          name: "route_status",
-          description:
-            "Show the current model routing state for this session: selected model, reason, turns used/budget, paused, pending.",
-          input: { type: "object", properties: {}, additionalProperties: false },
+          name: "route_status", description: "Show the actual and selected routing cells.",
+          input: { type: "object", additionalProperties: false },
           options: { namespace: "router", codemode: true },
-          execute: async (_args: any, tctx: any) => {
-            try {
-              const state = await loadState(ctx, tctx?.sessionID)
-              if (!state) return { content: "No routing state for this session yet." }
-              return {
-                content: [
-                  `model   : ${label(state.current)}`,
-                  `reason  : ${state.reason}`,
-                  `turns   : used ${state.used} / budget ${state.budget}`,
-                  `paused  : ${state.paused}`,
-                  `pending : ${state.pending ? `${state.pending.direction} — ${state.pending.hint}` : "none"}`,
-                  "history :",
-                  ...state.history
-                    .slice(-5)
-                    .map((e) => `  - ${new Date(e.at).toISOString()} ${e.trigger}: ${e.from} -> ${e.to} (${e.reason})`),
-                ].join("\n"),
-              }
-            } catch (err) {
-              return { content: `route_status failed: ${err instanceof Error ? err.message : String(err)}` }
-            }
+          execute: async (_args, tool) => {
+            const state = await loadState(ctx, tool.sessionID)
+            return { content: `${state?.mode ?? "AUTO"} · ${cellLabel(state?.current)} · ${state?.used ?? 0}/${state?.budget ?? cfg.defaultBudget}\n${state?.reason ?? "No decision yet."}` }
           },
         })
       })
     }
-
-    log.info("plugin.ready", {
-      tools: cfg.includeRerouteTool ? ["reroute", "route_status"] : [],
-    })
+    return () => abort.abort()
   },
-}
+})
