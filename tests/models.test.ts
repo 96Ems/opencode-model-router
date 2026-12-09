@@ -39,4 +39,14 @@ describe("live candidate matrix", () => {
       resolveConfig({ allowlist: ["gpt-6-sol"], denylist: ["openai/gpt-6.1-sol"] }))
     expect(result.map((m) => m.id)).toEqual(["gpt-6-sol"])
   })
+  test("blocks only configured model/variant combinations, including provider defaults", async () => {
+    const result = await collectCandidates(catalog([
+      model("gpt-6-astra", ["medium", "high", "xhigh"]),
+      model("gpt-6-sol", ["medium"]),
+      model("gpt-5.6-luna"),
+    ]), resolveConfig({ denyCells: [
+      "openai/gpt-6-astra#xhigh", "gpt-6-sol#medium", "gpt-5.6-luna#default",
+    ] }))
+    expect(result.map((m) => [m.id, m.variants])).toEqual([["gpt-6-astra", ["medium", "high"]]])
+  })
 })

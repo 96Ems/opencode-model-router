@@ -14,6 +14,7 @@ interface Snapshot {
   referenceAvailable?: boolean
   state?: RouteState
   candidates?: Candidate[]
+  denyCells?: string[]
   session?: ReturnType<typeof aggregate>
   week?: ReturnType<typeof aggregate>
   total?: ReturnType<typeof aggregate>
@@ -125,6 +126,7 @@ function statsLines(data: Snapshot): string[] {
 
 function Matrix(props: { data: Snapshot }) {
   const candidates = props.data.candidates ?? []
+  const denied = new Set(props.data.denyCells ?? [])
   return (
     <box flexDirection="column">
       <text>{"Modèle".padEnd(23) + EFFORTS.map((effort) => effort.padEnd(7)).join("") + "défaut"}</text>
@@ -134,12 +136,16 @@ function Matrix(props: { data: Snapshot }) {
             <text>{model.id.padEnd(23)}</text>
             <For each={[...EFFORTS, "default"]}>
               {(effort) => {
-                const available = effort === "default" ? model.variants.length === 0 : model.variants.includes(effort)
+                const available = effort === "default" || model.variants.includes(effort)
+                const blocked = denied.has(`${model.providerID}/${model.id}#${effort}`)
                 const cell = props.data.total?.cells?.[`${model.providerID}/${model.id}#${effort}`]
                 const uses = cell?.uses ?? 0
                 let color = "gray"
                 let symbol = "–"
-                if (available) {
+                if (available && blocked) {
+                  color = "red"
+                  symbol = "×"
+                } else if (available) {
                   color = "yellow"
                   if (cell && cell.errors >= 2 && cell.errors / uses >= 0.3) {
                     color = "red"
@@ -154,6 +160,7 @@ function Matrix(props: { data: Snapshot }) {
           </box>
         )}
       </For>
+      <text>Configurer les cases : /router-matrix-config (sélectionner une case pour la basculer)</text>
       <text>Cellules observées : usages · succès · tokens · cache · coût · agents · date · score appris</text>
       <For each={Object.entries(props.data.total?.cells ?? {})}>
         {([key, cell]) => <text>{`${key} : ${cell.uses} · ${Math.round(100 * cell.successes / cell.uses)} % · ${Math.round(cell.tokens / cell.uses)} · ${Math.round(cell.cache / cell.uses)} · ${cell.priced ? `${(cell.cost / cell.priced).toFixed(5)} $` : "—"} · ${cell.agents.length} · ${new Date(cell.last).toLocaleDateString()} · ${props.data.total?.learned?.[key]?.toFixed(3) ?? "—"}`}</text>}
@@ -166,6 +173,50 @@ export default Plugin.define({
   id: "model-router",
   setup(context) {
     const commands = ["status", "stats", "matrix", "reroute"] as const
+    context.keymap.layer(() => ({
+      mode: "global",
+      commands: [{
+        id: "router.matrix-config",
+        title: "Router matrix configuration",
+        palette: true,
+        slash: { name: "router-matrix-config" },
+        async run() {
+          while (true) {
+            const data = await snapshot(context)
+            const options = (data.candidates ?? []).flatMap((model) => {
+              const variants = [...model.variants, "default"]
+              return variants.map((variant) => {
+                const key = `${model.providerID}/${model.id}#${variant}`
+                let description = "Autorisée · sélectionner pour bloquer"
+                if (data.denyCells?.includes(key)) {
+                  description = "Bloquée · sélectionner pour autoriser"
+                }
+                return { title: `${model.id} #${variant}`, value: key, description }
+              })
+            })
+            if (!options.length) {
+              context.ui.toast.show({ message: "Aucune cellule disponible" })
+              return
+            }
+            const key = await context.ui.dialog.select({ title: "Router · autoriser/bloquer une case", options })
+            if (!key) {
+              return
+            }
+            try {
+              const result = await context.client.rpc(RouterRPC).toggleCell({ key }, { location: context.location }) as { denied: boolean }
+              let status = "autorisée"
+              if (result.denied) {
+                status = "bloquée"
+              }
+              context.ui.toast.show({ message: `${key} : ${status}` })
+            } catch {
+              context.ui.toast.show({ message: "Impossible de modifier la matrice" })
+              return
+            }
+          }
+        },
+      }],
+    }))
     context.ui.slot({ append: "home.footer.status", render: () => <Footer context={context} /> })
     context.ui.slot({
       append: "prompt.footer.status",

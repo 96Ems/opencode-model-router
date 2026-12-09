@@ -15,6 +15,23 @@ export const RouterRPC = Rpc.define({
       },
       output: { type: "object", additionalProperties: true },
     },
+    toggleCell: {
+      input: {
+        type: "object",
+        properties: { key: { type: "string" } },
+        required: ["key"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          denied: { type: "boolean" },
+          denyCells: { type: "array", items: { type: "string" } },
+        },
+        required: ["denied", "denyCells"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {
     changed: {

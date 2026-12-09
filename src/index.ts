@@ -3,7 +3,7 @@ import type { Context } from "@opencode/plugin/promise/plugin"
 import { resolveConfig } from "./config.ts"
 import { cellLabel, sameCell, selectCell, withinParent, type Cell } from "./decision.ts"
 import { createLogger } from "./logger.ts"
-import { collectCandidates, EFFORTS, MODEL_CANDIDATES, nearestVariant } from "./models.ts"
+import { collectCandidates, EFFORTS, isCellDenied, MODEL_CANDIDATES, nearestVariant } from "./models.ts"
 import { classify, type Direction } from "./router.ts"
 import { RouterRPC } from "./rpc.ts"
 import { loadState, newState, persist, saveState, type RouteState } from "./state.ts"
@@ -64,6 +64,14 @@ export default Plugin.define({
     let learning: Promise<Usage[]> | undefined
     const abort = new AbortController()
     let notify = (_sessionID: string) => {}
+    try {
+      const saved = await ctx.storage.get("matrix:denyCells")
+      if (Array.isArray(saved) && saved.every((value) => typeof value === "string")) {
+        cfg.denyCells = saved
+      }
+    } catch {
+      log.warn("matrix.load.failed")
+    }
 
     async function save(sessionID: string, state: RouteState) {
       await saveState(ctx, sessionID, state)
@@ -105,13 +113,13 @@ export default Plugin.define({
             return JSON.parse(JSON.stringify({ enabled: cfg.enabled, dryRun: cfg.dryRun, state: state ?? null }))
           }
           const [candidates, usage, catalog] = await Promise.all([
-            collectCandidates(ctx, cfg), readUsage(ctx).catch(() => []), ctx.model.list().catch(() => undefined),
+            collectCandidates(ctx, { ...cfg, denyCells: [] }), readUsage(ctx).catch(() => []), ctx.model.list().catch(() => undefined),
           ])
           const payload = {
             enabled: cfg.enabled, dryRun: cfg.dryRun, referenceModel: cfg.referenceModel,
             referenceAvailable: catalog?.data.some((model) =>
               model.enabled && model.status === "active" && `${model.providerID}/${model.id}` === cfg.referenceModel) ?? false,
-            state: state ?? null, candidates,
+            state: state ?? null, candidates, denyCells: cfg.denyCells,
             session: aggregate(usage.filter((row) => row.sessionID === sessionID)),
             week: aggregate(usage, Date.now() - 7 * 86400_000),
             total: aggregate(usage),
@@ -122,6 +130,32 @@ export default Plugin.define({
           const { sessionID } = input as { sessionID: string }
           return { enabled: await reroute(sessionID, "auto", "", true) }
         },
+        toggleCell: async (input) => serialized("matrix", async () => {
+          const { key } = input as { key: string }
+          const candidates = await collectCandidates(ctx, { ...cfg, denyCells: [] })
+          const cell = candidates.some((model) => {
+            const prefix = `${model.providerID}/${model.id}#`
+            if (!key.startsWith(prefix)) {
+              return false
+            }
+            const variant = key.slice(prefix.length)
+            return variant === "default" || model.variants.includes(variant)
+          })
+          if (!cell) {
+            throw new Error("Cellule indisponible")
+          }
+          const denied = !cfg.denyCells.includes(key)
+          let denyCells = cfg.denyCells.filter((entry) => entry !== key)
+          if (denied) {
+            denyCells = [...cfg.denyCells, key]
+          }
+          if (denied && !(await collectCandidates(ctx, { ...cfg, denyCells })).length) {
+            throw new Error("Au moins un modèle doit rester disponible")
+          }
+          await ctx.storage.set("matrix:denyCells", denyCells)
+          cfg.denyCells = denyCells
+          return { denied, denyCells }
+        }),
       })
       if (registration?.events) {
         notify = (sessionID) => { void registration.events.emit("changed", { sessionID }).catch(() => {}) }
@@ -208,7 +242,8 @@ export default Plugin.define({
             return
           }
           const valid = (cell?: Cell) => candidates.some((model) => model.id === cell?.id && model.providerID === cell.providerID &&
-            withinParent(model, parent, cfg) && (!cell.variant || model.variants.includes(cell.variant)))
+              !isCellDenied(cfg, cell!) &&
+              withinParent(model, parent, cfg) && (!cell.variant || model.variants.includes(cell.variant)))
           if (state.mode === "PAUSED" && !state.pending) {
             if (!cfg.dryRun && valid(state.selected)) {
               event.model = modelRef(state.selected!)

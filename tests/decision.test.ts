@@ -29,12 +29,27 @@ test("complex refactor implementation chooses a capped model at medium effort", 
   expect(result?.decision).toMatchObject({ modelID: sol.id, variant: "medium", turns: 3 })
 })
 
+test("editing a planning feature is implementation, not architecture planning", () => {
+  const prompt = "des modification a faire, je veux pouvoir ordonner un planning. la section admin user dois être un tableau. On doit pouvoir ajouter des coprésentateur en option. Un admin doit pouvoir réserver un créneau au nom de quelqu'un d'autre"
+  const classified = task(prompt)
+  expect(classified.phase).toBe("implementation")
+  expect(selectCell({ ...input, task: classified }, cfg)?.decision).toMatchObject({
+    modelID: sol.id, variant: "medium", turns: 3,
+  })
+})
+
 test("architecture planning can use high effort, but implementation is not planning", () => {
   const planning = selectCell({ ...input, task: task("Conçois l’architecture et compare les trade-offs") }, cfg)
   const implementation = selectCell({ ...input, task: task("Implémente cette architecture dans plusieurs fichiers") }, cfg)
   expect(planning?.decision).toMatchObject({ variant: "xhigh", turns: 8 })
   expect(implementation?.decision).toMatchObject({ modelID: sol.id, variant: "medium" })
   expect(implementation?.decision.turns).toBe(3)
+})
+
+test("non-architecture planning cannot use xhigh, while real design can", () => {
+  const analysis = { ...task("debug complexe"), phase: "plan" as const, difficulty: 0.9 }
+  expect(selectCell({ ...input, candidates: [astra], task: analysis }, cfg)?.decision.variant).not.toBe("xhigh")
+  expect(selectCell({ ...input, task: task("Conçois l’architecture et compare les trade-offs") }, cfg)?.decision.variant).toBe("xhigh")
 })
 
 test("refactor implementation never selects Astra and prefers a cheaper capable cell", () => {

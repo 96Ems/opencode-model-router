@@ -28,6 +28,8 @@ export interface ModelRouterOptions {
   scoresByFamily?: Record<string, number>
   allowlist?: string[]
   denylist?: string[]
+  /** Automatic routing exclusions: provider/model#variant (or model#variant). */
+  denyCells?: string[]
   maxCandidates?: number
   referenceModel?: string
   cacheSwitchPenalty?: number
@@ -49,6 +51,7 @@ export interface ResolvedConfig {
   scoresByFamily: Record<string, number>
   allowlist: string[]
   denylist: string[]
+  denyCells: string[]
   maxCandidates: number
   referenceModel: string
   cacheSwitchPenalty: number
@@ -138,6 +141,12 @@ export function resolveConfig(raw: ModelRouterOptions): ResolvedConfig {
     scoresByFamily: r.scoresByFamily ?? {},
     allowlist: r.allowlist ?? [],
     denylist: r.denylist ?? [],
+    denyCells: (r.denyCells ?? []).map((key) => {
+      if (key.includes("/")) {
+        return key
+      }
+      return `openai/${key}`
+    }),
     maxCandidates: clampInt(r.maxCandidates ?? 40, 1, 200),
     referenceModel: r.referenceModel ?? "openai/gpt-6.2-sol",
     cacheSwitchPenalty: Math.max(0, Math.min(1, Number(r.cacheSwitchPenalty ?? 0.18) || 0)),

@@ -1,5 +1,5 @@
 import type { ResolvedConfig } from "./config.ts"
-import { capability, EFFORTS, nearestVariant, validVariants, type Candidate, type Effort } from "./models.ts"
+import { capability, EFFORTS, isCellDenied, nearestVariant, validVariants, type Candidate, type Effort } from "./models.ts"
 import type { Task, Direction } from "./router.ts"
 import { learnedScore, type Usage } from "./stats.ts"
 
@@ -60,10 +60,12 @@ export function selectCell(input: Selection, cfg: ResolvedConfig) {
   const { task, current, parent } = input
   const taskDifficulty = task.phase === "implementation" ? Math.min(task.difficulty, 0.65) : task.difficulty
   const goal = Math.max(0.25, Math.min(1, taskDifficulty + (input.direction === "up" ? 0.18 : input.direction === "down" ? -0.18 : 0)))
+  const deepDesign = task.category === "architecture" && task.phase === "plan" &&
+    task.difficulty >= 0.8 && task.confidence >= 0.65
   let effortTarget = 0
   if (task.phase === "implementation" && task.category !== "debug") {
     effortTarget = 2
-  } else if (task.phase === "plan") {
+  } else if (deepDesign) {
     effortTarget = 4
   } else if (goal >= 0.69) {
     effortTarget = 3
@@ -95,8 +97,11 @@ export function selectCell(input: Selection, cfg: ResolvedConfig) {
     if (input.variant) {
       variants.splice(0, variants.length, nearestVariant(model, input.variant))
     }
-    return variants.filter((variant) => task.phase !== "implementation" || task.category === "debug" ||
-      EFFORTS.indexOf(variant as Effort) <= EFFORTS.indexOf("medium")).map((variant) => {
+    return variants.filter((variant) =>
+      !isCellDenied(cfg, { providerID: model.providerID, id: model.id, variant }) &&
+      (deepDesign || input.variant || (variant !== "xhigh" && variant !== "max")) &&
+      (task.phase !== "implementation" || task.category === "debug" ||
+        EFFORTS.indexOf(variant as Effort) <= EFFORTS.indexOf("medium"))).map((variant) => {
       const cell = { providerID: model.providerID, id: model.id, variant }
       let level = Math.max(0, EFFORTS.indexOf(variant as Effort))
       if (variant === undefined && validVariants(model).length) {

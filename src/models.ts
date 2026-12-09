@@ -18,6 +18,10 @@ export interface Candidate {
 export const EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const
 export type Effort = (typeof EFFORTS)[number]
 
+export function isCellDenied(cfg: ResolvedConfig, cell: { providerID: string; id: string; variant?: string }): boolean {
+  return cfg.denyCells.includes(`${cell.providerID}/${cell.id}#${cell.variant ?? "default"}`)
+}
+
 export const MODEL_CANDIDATES = [
   "gpt-5.6-luna",
   "gpt-6-luna",
@@ -72,6 +76,15 @@ export async function collectCandidates(ctx: Pick<Context, "model">, cfg: Resolv
     const family = typeof m.family === "string" ? m.family : undefined
     const score =
       family && cfg.scoresByFamily[family] !== undefined ? cfg.scoresByFamily[family] : undefined
+    const variants = m.variants.map((variant) => variant.id)
+    if (!variants.length && isCellDenied(cfg, { providerID: String(m.providerID), id: String(m.id) })) {
+      continue
+    }
+    const allowed = variants.filter((variant) =>
+      !isCellDenied(cfg, { providerID: String(m.providerID), id: String(m.id), variant }))
+    if (variants.length && !allowed.length) {
+      continue
+    }
 
     out.push({
       providerID: String(m.providerID ?? ""),
@@ -84,7 +97,7 @@ export async function collectCandidates(ctx: Pick<Context, "model">, cfg: Resolv
       tools: m.capabilities?.tools !== false,
       status: String(m.status ?? "active"),
       score,
-      variants: m.variants.map((variant) => variant.id),
+      variants: allowed,
     })
   }
 

@@ -13,11 +13,11 @@ const catalog = [light, intermediate, strong].map((cell) => ({
   variants: (cell === light ? ["none", "low"] : ["low", "medium", "high", "xhigh"]).map((id) => ({ id })),
 }))
 
-async function harness(options: ModelRouterOptions = {}, classifier?: () => unknown) {
+async function harness(options: ModelRouterOptions = {}, classifier?: () => unknown, saved?: Map<string, unknown>) {
   const hooks = new Map<string, Function>()
   const rpc = new Map<string, Function>()
   const tools = new Map<string, Function>()
-  const store = new Map<string, unknown>()
+  const store = saved ?? new Map<string, unknown>()
   const messages = new Map<string, { id: string; text: string; type: "user" }[]>()
   const sessions = new Map<string, { parentID?: string; model?: Cell }>()
   const events: unknown[] = []
@@ -78,6 +78,7 @@ async function harness(options: ModelRouterOptions = {}, classifier?: () => unkn
     },
     snapshot: async (sessionID?: string) => rpc.get("snapshot")!({ sessionID }),
     reroute: async (sessionID: string) => rpc.get("reroute")!({ sessionID }),
+    toggleCell: async (key: string) => rpc.get("toggleCell")!({ key }),
   }
 }
 
@@ -90,6 +91,59 @@ test("subagent prompt routes on its first primary request and ignores auxiliary 
     expect(await h.resolve("child", intermediate, "explore", "title")).toEqual(intermediate)
     expect(await h.resolve("child", intermediate, "explore")).toMatchObject(light)
     expect((await h.snapshot("child")).state.parentModel).toEqual(strong)
+  } finally { h.done() }
+})
+
+test("blocked cells are never routed automatically to the parent or its child", async () => {
+  const h = await harness({ denyCells: ["openai/gpt-6.2-astra#xhigh", "gpt-6.2-sol#xhigh"] })
+  try {
+    h.sessions.set("child", { parentID: "parent", model: intermediate })
+    h.sessions.set("parent", { model: strong })
+    await h.prompt("parent", "Conçois une architecture complexe")
+    const parent = await h.resolve("parent", intermediate, "build")
+    expect(parent.variant).not.toBe("xhigh")
+    await h.prompt("child", "Conçois une architecture complexe")
+    const child = await h.resolve("child", intermediate, "critique")
+    expect(child.variant).not.toBe("xhigh")
+    expect((await h.snapshot("child")).state.selected).toEqual(child)
+  } finally { h.done() }
+})
+
+test("matrix exclusions can be changed through RPC and persist across plugin setups", async () => {
+  const saved = new Map<string, unknown>()
+  const h = await harness({}, undefined, saved)
+  const key = "openai/gpt-6.2-astra#xhigh"
+  try {
+    expect(await h.toggleCell(key)).toMatchObject({ denied: true, denyCells: [key] })
+    expect((await h.snapshot()).denyCells).toEqual([key])
+    await h.prompt("s", "Conçois une architecture complexe")
+    expect((await h.resolve("s")).variant).not.toBe("xhigh")
+    await expect(h.toggleCell("openai/unknown#xhigh")).rejects.toThrow("Cellule indisponible")
+  } finally { h.done() }
+  const resumed = await harness({}, undefined, saved)
+  try {
+    expect((await resumed.snapshot()).denyCells).toEqual([key])
+    expect(await resumed.toggleCell(key)).toMatchObject({ denied: false, denyCells: [] })
+    await resumed.prompt("s2", "Conçois une architecture complexe")
+    expect((await resumed.resolve("s2")).variant).toBe("xhigh")
+  } finally { resumed.done() }
+})
+
+test("the matrix editor refuses to remove the last routable model", async () => {
+  const h = await harness({ allowlist: ["gpt-6.2-astra"],
+    denyCells: ["gpt-6.2-astra#low", "gpt-6.2-astra#medium", "gpt-6.2-astra#high"] })
+  try {
+    await expect(h.toggleCell("openai/gpt-6.2-astra#xhigh")).rejects.toThrow("Au moins un modèle")
+    expect((await h.snapshot()).denyCells).not.toContain("openai/gpt-6.2-astra#xhigh")
+  } finally { h.done() }
+})
+
+test("cell exclusions do not override an explicit human model request", async () => {
+  const h = await harness({ denyCells: ["gpt-6.2-astra#xhigh"] })
+  try {
+    await h.prompt("s", "utilise GPT-6.2 Astra xhigh")
+    expect(await h.resolve("s")).toEqual({ ...strong, variant: "xhigh" })
+    expect((await h.snapshot("s")).state.mode).toBe("MANUEL")
   } finally { h.done() }
 })
 

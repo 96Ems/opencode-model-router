@@ -17,8 +17,8 @@ export type Direction = "up" | "down" | "auto"
 export function classifyLocally(question: string, summary: string, agent: string, cfg: ResolvedConfig): Task {
   const text = question.toLowerCase()
   const task: Task = { category: "question", phase: "analysis", difficulty: 0.30, confidence: 0.88, tools: false, turns: cfg.defaultBudget }
-  const implementation = /\b(implément\w*|implement\w*|code|écris|write|ajoute|corrige|modifie|modify|edit|rename|crée|create|applique|apply|refact\w*|restructur\w*)\b/u.test(text)
-  const planning = /\b(conçois|conception|design|planifie|planning|propose|architecture|architectur\w*|redesign|trade[- ]?off|décide)\b/u.test(text)
+  const implementation = /\b(implément\w*|implement\w*|code|écris|write|ajout\w*|corrige|modifi\w*|modify|edit|rename|crée|create|applique|apply|refact\w*|restructur\w*|je veux pouvoir|on doit pouvoir|doit pouvoir|dois être)\b/u.test(text)
+  const planning = /\b(conçois|conception|design|planifie|propose|architecture|architectur\w*|redesign|trade[- ]?off|décide)\b/u.test(text)
   if (implementation && (/\b(refact\w*|restructur\w*|architecture|architectur\w*|migration)\b/u.test(text))) {
     Object.assign(task, { category: "refacto", phase: "implementation", difficulty: 0.76, tools: true, turns: cfg.defaultBudget })
   } else if (planning) {
@@ -29,7 +29,7 @@ export function classifyLocally(question: string, summary: string, agent: string
     Object.assign(task, { category: "debug", difficulty: 0.72, tools: true })
   } else if (/\b(tests?|tester|specs?|coverage)\b/u.test(text)) {
     Object.assign(task, { category: "test", phase: "implementation", difficulty: 0.59, tools: true })
-  } else if (/\b(implement\w*|implément\w*|ajoute|corrige|modify|modifie|edit|rename)\b/u.test(text)) {
+  } else if (implementation) {
     Object.assign(task, { category: "édition simple", phase: "implementation", difficulty: 0.61, tools: true })
   } else if (/\b(cherche|search|find|explor\w*|liste|locat\w*)\b/u.test(text)) {
     Object.assign(task, { category: "recherche", difficulty: 0.34, tools: true })
