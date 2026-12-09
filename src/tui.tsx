@@ -34,11 +34,8 @@ export function badge(data: Snapshot): string {
   if (!state) return "○ ROUTER · aucune requête"
   const mode = state.mode ?? "AUTO"
   let text = `${mode === "AUTO" ? "●" : "◐"} ${mode} · ${state.current?.id ?? "aucune requête"}`
-  if (state.current?.id) text += ` · ${state.current.variant ?? "défaut"}`
-  if (state.agent) text += ` · ${state.agent}`
-  text += ` · ${state.used ?? 0}/${state.budget ?? "—"}`
+  if (state.current?.id) text += `#${state.current.variant ?? "défaut"}`
   if (state.lastTransition && Date.now() - state.lastTransition.at < 60_000) text += " · ↻"
-  if (typeof state.cacheRead === "number") text += ` · cache ${state.cacheRead.toLocaleString()}`
   return text
 }
 
