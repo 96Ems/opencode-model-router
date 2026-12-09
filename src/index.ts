@@ -334,7 +334,8 @@ export default Plugin.define({
             const state = await loadState(ctx, sessionID) ?? newState(cfg.defaultBudget)
             if (event.type === "session.model.selected") {
               const selected = event.data.model as Cell
-              if (cfg.enabled && !cfg.dryRun && cfg.respectUserOverride && !sameCell(selected, state.selected)) {
+              if (cfg.enabled && !cfg.dryRun && cfg.respectUserOverride &&
+                  !state.pending && !sameCell(selected, state.selected)) {
                 state.mode = "MANUEL"
                 state.manual = {}
                 state.selected = selected
