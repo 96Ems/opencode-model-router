@@ -158,8 +158,8 @@ test("classifier failure or broken JSON does not change or fail the session", as
     const h = await harness({ router: { id: intermediate.id } }, classifier)
     try {
       await h.prompt("s", "Quelle est la capitale du Japon ?")
-      expect(await h.resolve("s")).toEqual(intermediate)
-      expect((await h.snapshot("s")).state.mode).toBe("PAUSED")
+      expect(await h.resolve("s")).toMatchObject(light)
+      expect((await h.snapshot("s")).state.mode).toBe("AUTO")
     } finally { h.done() }
   }
 })
