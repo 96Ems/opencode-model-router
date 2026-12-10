@@ -30,14 +30,17 @@ async function snapshot(context: Context, sessionID?: string, compact = false): 
 }
 
 export function badge(data: Snapshot): string {
-  const state = data.state
-  if (data.enabled === false) return "○ ROUTER OFF"
-  if (!state) return "○ ROUTER · aucune requête"
-  const mode = state.mode ?? "AUTO"
-  let text = `${mode === "AUTO" ? "●" : "◐"} ${mode} · ${state.current?.id ?? "aucune requête"}`
-  if (state.current?.id) text += `#${state.current.variant ?? "défaut"}`
-  if (state.lastTransition && Date.now() - state.lastTransition.at < 60_000) text += " · ↻"
-  return text
+  let status = "ROUTAGE ?"
+  if (data.enabled === false || data.dryRun || (data.state && data.state.mode !== "AUTO")) {
+    status = "ROUTAGE OFF"
+  } else if (data.enabled === true) {
+    status = "ROUTAGE ON"
+  }
+  const last = data.state?.history.at(-1)?.to
+  if (last) {
+    return `${status} · ${last}`
+  }
+  return status
 }
 
 function Footer(props: { context: Context; sessionID?: string }) {
@@ -46,7 +49,8 @@ function Footer(props: { context: Context; sessionID?: string }) {
     (sessionID) => snapshot(props.context, sessionID || undefined, true),
   )
   const stop = props.context.data.listen(({ details }) => {
-    if (details.type === "plugin.updated") {
+    if (details.type === "plugin.updated" ||
+        (details.type === "session.step.started" && details.data.sessionID === props.sessionID)) {
       void refetch()
     }
   })
@@ -217,9 +221,8 @@ export default Plugin.define({
         },
       }],
     }))
-    context.ui.slot({ append: "home.footer.status", render: () => <Footer context={context} /> })
     context.ui.slot({
-      append: "prompt.footer.status",
+      append: "sidebar.footer",
       render: (props) => <Footer context={context} sessionID={props.sessionID} />,
     })
     context.keymap.layer(() => ({
