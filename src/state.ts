@@ -1,3 +1,28 @@
+import type { Context } from "@opencode/plugin/promise/plugin"
+import type { Cell, Decision } from "./decision.ts"
+import type { Direction, Task } from "./router.ts"
+
+export interface RouteState {
+  mode: "AUTO" | "MANUEL" | "PAUSED" | "OFF"
+  current?: Cell
+  selected?: Cell
+  decision?: Decision
+  manual?: { cell?: Cell; variant?: string; explicitModel?: boolean }
+  agent?: string
+  parentModel?: Cell
+  task?: Task
+  reason?: string
+  promptID?: string
+  budget: number
+  used: number
+  cacheRead?: number
+  contextTokens?: number
+  toolSeries?: boolean
+  pending?: { direction: Direction; hint: string }
+  history: RouteHistoryEntry[]
+  lastTransition?: { at: number; from: string; to: string }
+}
+
 export interface RouteHistoryEntry {
   at: number
   from: string
@@ -6,44 +31,37 @@ export interface RouteHistoryEntry {
   reason: string
 }
 
-export interface RoutePending {
-  direction: "up" | "down" | "auto"
-  hint: string
+export function newState(budget: number): RouteState {
+  return { mode: "AUTO", budget, used: 0, history: [] }
 }
 
-export interface RouteState {
-  current: { providerID: string; id: string }
-  reason: string
-  /** Number of model steps allowed before re-routing. */
-  budget: number
-  /** Model steps elapsed since the last route. */
-  used: number
-  /** Set when a user manually overrode the model; routing stops until re-armed. */
-  paused: boolean
-  /** Consecutive observed mismatches (used for override detection). */
-  mismatches: number
-  /** Steps to tolerate a mismatch after a route (switchModel may lag one step). */
-  grace: number
-  pending?: RoutePending
-  updatedAt: number
-  history: RouteHistoryEntry[]
-}
-
-export const stateKey = (sessionID: string) => `route:${sessionID}`
-
-export async function loadState(ctx: any, sessionID: string): Promise<RouteState | undefined> {
+export async function loadState(ctx: Context, sessionID: string): Promise<RouteState | undefined> {
   try {
-    const value = await ctx.storage.get(stateKey(sessionID))
-    return (value as RouteState | undefined) ?? undefined
+    const stored = await ctx.storage.get(`route:${sessionID}`)
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+      return
+    }
+    const state = stored as unknown as Partial<RouteState> & { paused?: boolean }
+    return {
+      ...state,
+      mode: state.mode ?? (state.paused ? "PAUSED" : "AUTO"),
+      history: Array.isArray(state.history) ? state.history.filter((entry) => entry && typeof entry === "object") : [],
+      used: Number.isFinite(state.used) ? state.used! : 0,
+      budget: Number.isFinite(state.budget) ? state.budget! : 1,
+    }
   } catch {
     return undefined
   }
 }
 
-export async function saveState(ctx: any, sessionID: string, state: RouteState): Promise<void> {
+export async function saveState(ctx: Context, sessionID: string, state: RouteState): Promise<void> {
+  await persist(ctx, `route:${sessionID}`, state)
+}
+
+export async function persist(ctx: Context, key: string, value: unknown): Promise<void> {
   try {
-    await ctx.storage.set(stateKey(sessionID), state)
+    await ctx.storage.set(key, JSON.parse(JSON.stringify(value)))
   } catch {
-    // storage failures must never break a session
+    // Telemetry and routing state are best effort.
   }
 }
